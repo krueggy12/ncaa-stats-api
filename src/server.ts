@@ -1,8 +1,12 @@
 import Fastify from 'fastify';
-import { cache } from './cache';
+import { cache, TTLCache } from './cache';
 import { fetchScoreboard } from './scraper/scoreboard';
 import { fetchBoxScore } from './scraper/boxscore';
+import { fetchLeaderboard } from './scraper/leaderboard';
 import { closeBrowser } from './scraper/browser';
+
+// Stats change at most once a day — cache for 30 minutes
+const statsCache = new TTLCache(30 * 60);
 
 const app = Fastify({ logger: true });
 
@@ -32,6 +36,38 @@ app.get<{ Querystring: { date?: string } }>('/scoreboard', async (req, reply) =>
   } catch (err) {
     req.log.error(err);
     return reply.status(502).send({ error: 'Failed to fetch scoreboard from NCAA' });
+  }
+});
+
+// ── Stats Leaderboard ─────────────────────────────────────────────────────────
+//
+// Proxies the FanGraphs college leaderboard API through a stealth browser to
+// bypass Cloudflare's JS challenge (which blocks plain fetch() with 403).
+// Accepts the same query params the FanGraphs API uses so D1 Diamond can swap
+// the base URL without changing anything else.
+//
+// Required: stats=bat|pit
+// Optional: sortstat, sortdir, qual, pageitems, pagenum, conference, team, seasonstart, seasonend
+
+app.get<{ Querystring: Record<string, string> }>('/stats', async (req, reply) => {
+  const { stats } = req.query;
+
+  if (stats !== 'bat' && stats !== 'pit') {
+    return reply.status(400).send({ error: 'stats query param must be "bat" or "pit"' });
+  }
+
+  const params = new URLSearchParams(req.query);
+  const cacheKey = `stats:${params}`;
+  const cached = statsCache.get(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const data = await fetchLeaderboard(params);
+    statsCache.set(cacheKey, data);
+    return data;
+  } catch (err) {
+    req.log.error(err);
+    return reply.status(502).send({ error: 'Failed to fetch stats from FanGraphs' });
   }
 });
 
